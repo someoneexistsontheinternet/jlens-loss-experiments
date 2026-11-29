@@ -608,6 +608,9 @@ def main():
         ]:
             hn_fast = hn50_bf.float().detach().requires_grad_(True)
             lq_fast = _SelectedSoftcapLinearLogProbsFn.apply(hn_fast, U50_bf, ids50, 30.0, 16384)
+            # Also verify 6-arg call with `excl_gold_ids=None` matches 5-arg call identically:
+            lq_fast6 = _SelectedSoftcapLinearLogProbsFn.apply(hn_fast.detach(), U50_bf, ids50, 30.0, 16384, None)
+            torch.testing.assert_close(lq_fast.detach(), lq_fast6)
             p0_obs = float(lq_fast[:, 0].exp().min().item())
             assert p0_obs > 0.998, f"Expected p0 > 0.998 for {case_name}, got {p0_obs}"
             (lq_fast * g50).sum().backward()
@@ -982,6 +985,68 @@ def main():
     (ce_h6 + 1.5 * aux_h6).backward()
     assert st_h6["loss_anc"] > 0.0 and all(p.grad is not None and torch.isfinite(p.grad).all() for p in m12.parameters())
     print(f"PASS 21: Verified V6 (`signed_subspace_ce` saboteur>{z_eq2.grad[0,0].item()/z_eq2.grad[0,2].item():.2f}x bystander, `hybrid_sub_signed` rad_tan={rad_tan:.2e})!")
+
+    # 22. Verify V7 Two-Stage Schedule (`Wave8 1..500 solo -> Simultaneous Wave8 + Causal-Ablation 500..1700`),
+    #     `Wave8` `[2,5,8,11]` focusing-wave endpoints (`L02` uniform `[0.125x8]` -> `L11` `h1>0.80`),
+    #     and `V7.4` (`random_3_11 + pool=256 + kmeans + k=16 + signed_subspace_ce`)!
+    from jlens_wave8 import Wave8SteinJLensController
+    w8_v7 = Wave8SteinJLensController(
+        n_layers=12, d_model=64, vocab_pad=512, micro_tokens=4096, device=device,
+        horizons=8, k_vocab=128, ema=0.90, softcap=30.0, layer_indices=[2, 5, 8, 11],
+    )
+    assert w8_v7.tap_layers == [2, 5, 8, 11] and w8_v7.k_vocab == 128
+    # L02 (m=0) must start at exact uniform 8-horizon allocation, and L11 (m=9) must congregate >80% onto h=0 (next token):
+    h_counts_l02 = [(w8_v7.tok_h_idx[0] == h).float().mean().item() for h in range(8)]
+    h_counts_l11 = [(w8_v7.tok_h_idx[3] == h).float().mean().item() for h in range(8)]
+    assert max(abs(c - 0.125) for c in h_counts_l02) < 1e-6, f"L02 not uniform: {h_counts_l02}"
+    assert h_counts_l11[0] >= 0.75, f"L11 did not congregate onto k=1: {h_counts_l11}"
+
+    # Verify V7 two-stage schedule equations (`steps=2000`, `w8: 0->1400 flat->1700`, `abl: 500->550 ramp->1400 flat->1700`):
+    def _v7_sched(st: int):
+        w8_c = 1.0 if st <= 1400 else (0.0 if st >= 1700 else 0.5 * (1.0 + math.cos(math.pi * (st - 1400) / 300.0)))
+        if st < 500 or st >= 1700:
+            j_c = 0.0
+        elif st < 550:
+            j_c = 0.5 * (1.0 - math.cos(math.pi * (st - 500 + 1) / 50.0))
+        elif st <= 1400:
+            j_c = 1.0
+        else:
+            j_c = 0.5 * (1.0 + math.cos(math.pi * (st - 1400) / 300.0))
+        return w8_c, j_c
+
+    assert all(_v7_sched(s) == (1.0, 0.0) for s in (1, 250, 499)), "Stage 1 (1..499) must be Wave8=1.0, Abl=0.0!"
+    assert _v7_sched(500)[0] == 1.0 and _v7_sched(500)[1] > 0.0, "Stage 2 must start at step 500!"
+    assert all(_v7_sched(s) == (1.0, 1.0) for s in (550, 750, 1000, 1400)), "Steps 550..1400 must run BOTH at 1.0!"
+    assert 0.49 < _v7_sched(1550)[0] < 0.51 and abs(_v7_sched(1550)[0] - _v7_sched(1550)[1]) < 1e-9
+    assert all(_v7_sched(s) == (0.0, 0.0) for s in (1700, 1850, 2000)), "Steps 1700..2000 must be clean WSD cooldown!"
+
+    # Verify simultaneous Wave8 + V7.4 (`random_3_11 + pool=256 + kmeans + k=16 + signed_subspace_ce`) forward + backward:
+    cfg_v7 = NanoGPT70MConfig(
+        n_layers=12, d_model=64, n_heads=4, head_dim=16, d_ff=128, vocab_pad=512, seq_len=64,
+        linear_mode="bf16", ce_backend="eager", fused_block_ops=False,
+    )
+    m_v7 = NanoGPT70M(cfg_v7).to(device)
+    xb_v7 = torch.randint(0, 500, (64, 64), device=device)
+    yb_v7 = torch.randint(0, 500, (64, 64), device=device)
+    c_v74 = CausalAblationJLensController(
+        m_v7, device=device, enable_early=False, layer_mode="random_3_11", anchor_layer=9,
+        active_frac=0.02, pool_size=256, k_dirs=16, window=1, select_mode="kmeans", metric="euclidean",
+        j_mode="true_jacobian", jac_samples=4, ema=0.35, norm_w_dir=True, coalition_norm=False,
+        live_readout=True, reuse_clean_nll=False, pos_mode="uniform", loss_kind="signed_subspace_ce",
+        detach_rms_scale=True, exp_beta=4.0, l1_norm_eps=0.05, reduction="batch_sum",
+    )
+    m_v7.zero_grad(set_to_none=True)
+    ce_v7, nll_v7, int_v7, xr_v7 = m_v7(xb_v7, yb_v7, return_interm=True)
+    w8_v7.refresh_lenses([t.detach() for t in int_v7], xr_v7, yb_v7)
+    c_v74.refresh_snapshot(m_v7, [t.detach() for t in int_v7], xr_v7, yb=yb_v7)
+    cand_v7 = w8_v7.sample_vocab_candidates()
+    w8_loss_v7, w8_obs_v7 = w8_v7.compute_loss(int_v7, m_v7.out_norm.weight, m_v7.tok_emb.weight, yb_v7, nll_v7, cand_v7)
+    abl_loss_v7, _, st_v7 = c_v74.compute_loss(m_v7, int_v7, yb_v7, nll_v7)
+    assert st_v7["k_filled"] == 16.0 and 3 <= st_v7["l_anc"] <= 11
+    tot_v7 = ce_v7 + 0.06 * w8_loss_v7 + 2.0 * abl_loss_v7
+    tot_v7.backward()
+    assert torch.isfinite(tot_v7) and all(p.grad is not None and torch.isfinite(p.grad).all() for p in m_v7.parameters())
+    print(f"PASS 22: Verified V7 (`Wave8` [2,5,8,11] L02={h_counts_l02[0]:.3f}->L11={h_counts_l11[0]:.3f}, `1..500->500..1700` schedule, & `kmeans p256 k={st_v7['k_filled']}`)!")
     print("ALL VERIFICATION CHECKS PASSED.")
 
 

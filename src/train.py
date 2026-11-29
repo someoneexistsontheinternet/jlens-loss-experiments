@@ -163,12 +163,15 @@ def main():
     ap.add_argument("--jlens-end-frac", type=float, default=1.0)
     ap.add_argument("--jlens-every", type=int, default=1, help="Apply J-Lens every N steps (reduces FLOP/time tax)")
     ap.add_argument("--jlens-upd-every", type=int, default=25)
-    # Hybrid Stage 1 (Low-FLOP Sparse Wave8 Multi-Horizon Lookahead Prior -> Stage 2 Causal-Ablation RL):
+    # Hybrid Stage 1 (Low-FLOP Sparse Wave8 Multi-Horizon Lookahead Prior -> Stage 2 Simultaneous Wave8 + Causal-Ablation):
     ap.add_argument("--hybrid-w8-weight", type=float, default=0.05)
     ap.add_argument("--hybrid-w8-start-frac", type=float, default=0.0)
+    ap.add_argument("--hybrid-w8-flat-end-frac", type=float, default=-1.0, help="Hold flat w8_cos=1.0 plateau up to this step fraction before cosine decay to --hybrid-w8-end-frac")
     ap.add_argument("--hybrid-w8-end-frac", type=float, default=0.55)
     ap.add_argument("--hybrid-w8-every", type=int, default=4)
-    ap.add_argument("--hybrid-w8-layers", type=str, default="", help="Optional comma-separated 1-indexed taps e.g. '3,5,7,9'")
+    ap.add_argument("--hybrid-w8-layers", type=str, default="", help="Optional comma-separated 1-indexed taps e.g. '2,5,8,11'")
+    ap.add_argument("--hybrid-w8-kvocab", type=int, default=4096, help="Sampled-softmax negative count for hybrid Wave8")
+    ap.add_argument("--hybrid-w8-upd-every", type=int, default=-1, help="Stein lens refresh interval for hybrid Wave8 (-1 inherits --jlens-upd-every)")
     ap.add_argument("--hybrid-w8-ema", type=float, default=0.90)
     # Phase 4 Causal-Ablation Workspace J-Lens flags:
     ap.add_argument("--abl-early-layer", type=int, default=3)
@@ -270,7 +273,8 @@ def main():
     fwd_model = torch.compile(raw_model, mode=args.compile_mode) if args.compile else raw_model
 
     is_hybrid = args.jlens_mode in ("hybrid", "hybrid_wave8_abl")
-    use_jlens = args.jlens_mode in ("wave8", "ablation") or is_hybrid
+    run_abl   = (args.jlens_mode == "ablation") or (is_hybrid and args.jlens_weight > 0.0)
+    use_jlens = (args.jlens_mode == "wave8" and args.jlens_weight > 0.0) or run_abl
     w8_tap_layers = [int(x) for x in args.hybrid_w8_layers.split(",") if x.strip()] if args.hybrid_w8_layers.strip() else None
     jlens_ctrl = None
     w8_ctrl = None
@@ -283,13 +287,14 @@ def main():
             device=device,
             unigram_path=data_dir / "unigram_counts_50432.npy",
             horizons=args.jlens_horizons,
+            k_vocab=args.hybrid_w8_kvocab if is_hybrid else 4096,
             ema=args.hybrid_w8_ema if is_hybrid else 0.90,
             softcap=cfg.softcap,
             layer_indices=w8_tap_layers if is_hybrid else None,
         )
         if args.jlens_mode == "wave8":
             jlens_ctrl = w8_ctrl
-    if args.jlens_mode == "ablation" or is_hybrid:
+    if run_abl:
         jlens_ctrl = CausalAblationJLensController(
             raw_model=raw_model,
             device=device,
@@ -410,8 +415,11 @@ def main():
             abl_meta.update({
                 "hybrid_w8_weight": args.hybrid_w8_weight,
                 "hybrid_w8_start_frac": args.hybrid_w8_start_frac,
+                "hybrid_w8_flat_end_frac": args.hybrid_w8_flat_end_frac,
                 "hybrid_w8_end_frac": args.hybrid_w8_end_frac,
                 "hybrid_w8_every": args.hybrid_w8_every,
+                "hybrid_w8_kvocab": args.hybrid_w8_kvocab,
+                "hybrid_w8_upd_every": args.hybrid_w8_upd_every,
                 "hybrid_w8_layers": w8_ctrl.tap_layers,
             })
     logger = CompressedJSONLLogger(log_p, {
@@ -439,12 +447,14 @@ def main():
         **abl_meta,
     })
 
-    stable_end = int(args.steps * 0.80)
-    j_start    = args.jlens_start_step if args.jlens_start_step >= 0 else int(args.steps * args.jlens_start_frac)
-    j_end      = int(args.steps * args.jlens_end_frac)
-    j_flat_end = int(round(args.steps * args.jlens_flat_end_frac)) if args.jlens_flat_end_frac >= 0.0 else -1
-    w8_start   = int(args.steps * args.hybrid_w8_start_frac)
-    w8_end     = int(args.steps * args.hybrid_w8_end_frac)
+    stable_end  = int(args.steps * 0.80)
+    j_start     = args.jlens_start_step if args.jlens_start_step >= 0 else int(args.steps * args.jlens_start_frac)
+    j_end       = int(args.steps * args.jlens_end_frac)
+    j_flat_end  = int(round(args.steps * args.jlens_flat_end_frac)) if args.jlens_flat_end_frac >= 0.0 else -1
+    w8_start    = int(args.steps * args.hybrid_w8_start_frac)
+    w8_flat_end = int(round(args.steps * args.hybrid_w8_flat_end_frac)) if args.hybrid_w8_flat_end_frac >= 0.0 else -1
+    w8_end      = int(args.steps * args.hybrid_w8_end_frac)
+    w8_upd_ev   = args.hybrid_w8_upd_every if args.hybrid_w8_upd_every > 0 else args.jlens_upd_every
     t_win = time.perf_counter()
     last_s = 0
     steady_ms = []
@@ -488,23 +498,33 @@ def main():
                 j_cos = 0.5 * (1.0 + math.cos(math.pi * (step - eff_start) / max(1, j_end - eff_start)))
 
         w8_cos = 0.0
-        if is_hybrid:
-            eff_w8_start = max(args.warmup if args.hybrid_w8_start_frac == 0.0 else w8_start, 0)
-            if step < w8_start or step >= w8_end:
-                w8_cos = 0.0
-            elif args.hybrid_w8_start_frac > 0.0 and step < w8_start + ramp_steps:
-                w8_cos = 0.5 * (1.0 - math.cos(math.pi * (step - w8_start + 1) / float(ramp_steps)))
-            elif step <= eff_w8_start:
-                w8_cos = 1.0
+        if is_hybrid and args.hybrid_w8_weight > 0.0:
+            if w8_flat_end >= 0:
+                if step < w8_start or (step >= w8_end and w8_flat_end < w8_end) or step > w8_end:
+                    w8_cos = 0.0
+                elif args.hybrid_w8_start_frac > 0.0 and step < w8_start + ramp_steps:
+                    w8_cos = 0.5 * (1.0 - math.cos(math.pi * (step - w8_start + 1) / float(ramp_steps)))
+                elif step <= w8_flat_end:
+                    w8_cos = 1.0
+                else:
+                    w8_cos = 0.5 * (1.0 + math.cos(math.pi * (step - w8_flat_end) / max(1, w8_end - w8_flat_end)))
             else:
-                w8_cos = 0.5 * (1.0 + math.cos(math.pi * (step - eff_w8_start) / max(1, w8_end - eff_w8_start)))
+                eff_w8_start = max(args.warmup if args.hybrid_w8_start_frac == 0.0 else w8_start, 0)
+                if step < w8_start or step >= w8_end:
+                    w8_cos = 0.0
+                elif args.hybrid_w8_start_frac > 0.0 and step < w8_start + ramp_steps:
+                    w8_cos = 0.5 * (1.0 - math.cos(math.pi * (step - w8_start + 1) / float(ramp_steps)))
+                elif step <= eff_w8_start:
+                    w8_cos = 1.0
+                else:
+                    w8_cos = 0.5 * (1.0 + math.cos(math.pi * (step - eff_w8_start) / max(1, w8_end - eff_w8_start)))
 
         cadence_ok   = ((step - max(1, j_start)) % max(1, args.jlens_every) == 0)
         active_jlens = use_jlens and (j_cos > 1e-6) and cadence_ok
         cadence_w8   = (step == 1) or ((step % max(1, args.hybrid_w8_every)) == 0)
         active_w8    = is_hybrid and (w8_cos > 1e-6) and cadence_w8
         prewarm_snap = (
-            (args.jlens_mode == "ablation" or is_hybrid)
+            run_abl
             and j_start > 0
             and step in (max(1, j_start - args.jlens_upd_every), max(1, j_start - 1))
         )
@@ -525,7 +545,7 @@ def main():
                     interm_det = None
                     tot_loss = ce_loss
                     if active_w8:
-                        did_w8_ref = (micro_i == 0) and (step == 1 or (step - last_w8_upd_step) >= args.jlens_upd_every)
+                        did_w8_ref = (micro_i == 0) and (step == 1 or (step - last_w8_upd_step) >= w8_upd_ev)
                         if did_w8_ref:
                             interm_det = [t.detach() for t in interm]
                             w8_ctrl.refresh_lenses(interm_det, x_raw, yb)

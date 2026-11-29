@@ -202,8 +202,10 @@ class _SelectedSoftcapLinearLogProbsFn(torch.autograd.Function):
         ids: Tensor,
         softcap: float,
         chunk_sz: int = 4096,
-        excl_gold_ids: Tensor | None = None,
+        *opt_excl,
     ) -> Tensor:
+        excl_gold_ids: Tensor | None = opt_excl[0] if len(opt_excl) > 0 else None
+        ctx.n_opt_args = len(opt_excl)
         N, D = hn_fp32.shape
         k = ids.shape[1]
         V = U_bf16.shape[0]
@@ -310,7 +312,7 @@ class _SelectedSoftcapLinearLogProbsFn(torch.autograd.Function):
             b_sl.scatter_(1, ids_sl, sel_grad_fp32.to(torch.bfloat16))
             torch.matmul(b_sl, U_bf16, out=dhn_bf[s:e])
 
-        return dhn_bf.to(ctx.hn_dtype), None, None, None, None, None
+        return (dhn_bf.to(ctx.hn_dtype), None, None, None, None) + (None,) * ctx.n_opt_args
 
 
 # ==============================================================================
