@@ -87,6 +87,8 @@ def main():
             "abl_select_mode": meta.get("abl_select_mode", None),
             "abl_loss_kind": meta.get("abl_loss_kind", None),
             "abl_reduction": meta.get("abl_reduction", None),
+            "abl_comp_only": meta.get("abl_comp_only", None),
+            "abl_detach_rms_scale": meta.get("abl_detach_rms_scale", None),
             "abl_j_mode": meta.get("abl_j_mode", None),
             "abl_norm_w_dir": meta.get("abl_norm_w_dir", None),
             "abl_coalition_norm": meta.get("abl_coalition_norm", None),

@@ -767,6 +767,67 @@ def main():
     assert gs0.numel() == 0 and ge0.numel() == 0
     assert ctrl_l9_v3.estimate_refresh_flops(8) > 0.0
     print(f"PASS 18: Verified V3 P0-6 (tracked={ctrl_l9_v3.tracked_layers}), P0-3 (active_mean ratio={ratio_am:.2f}), OOB/empty guards, & FLOP counter!")
+
+    # 19. Verify J-Lens V4 (`subspace_ce` + `detach_rms_scale=True` -> exact 0.0 `x_perp` scratchpad grad & 0.0 unprobed `y_gold` grad;
+    #     `comp_only=True` -> exact 0.0 usefulness when downstream blocks are zeroed, removing identity-skip cheat; `signed_raw_clamped`):
+    D_v4, V_v4 = 32, 64
+    ro_v4 = FrozenSoftcapReadout(torch.exp(torch.linspace(-0.5, 0.8, D_v4, device=device)), torch.randn((V_v4, D_v4), device=device) * 0.3).to(device)
+    lens_v4 = WorkspaceJLens(D_v4, ro_v4, device, norm_input=False, is_identity=False, norm_w_dir=True).to(device)
+    with torch.no_grad():
+        lens_v4.J.copy_(torch.eye(D_v4, device=device) + 0.1 * torch.randn((D_v4, D_v4), device=device))
+    ids_v4 = torch.tensor([[0, 1, 2, 3]], device=device)
+    val_v4 = torch.ones((1, 4), dtype=torch.bool, device=device)
+    u_v4   = torch.tensor([[-0.25, 0.55, 0.05, 0.05]], device=device)
+    w_span, _, _ = lens_v4.candidate_vectors(ids_v4, metric="euclidean")  # [1, 4, D_v4]
+
+    x_v4 = torch.randn((1, D_v4), device=device, requires_grad=True)
+    z_sel_v4 = lens_v4.selected_logits(x_v4, ids_v4, detach_rms_scale=True)
+    loss_sub = compute_feature_loss_pregathered(z_sel_v4, u_v4, val_v4, loss_kind="subspace_ce", exp_beta=4.0, l1_norm_eps=0.05).sum()
+    loss_sub.backward()
+    # Project `x_v4.grad` out of `span(w_span)` and verify orthogonal residual component `g_perp` is identically 0!
+    q_basis, _ = torch.linalg.qr(w_span[0].t())  # [D_v4, 4] orthonormal basis of probed subspace
+    g_v4 = x_v4.grad[0]
+    g_proj = q_basis @ (q_basis.t() @ g_v4)
+    g_perp_err = float((g_v4 - g_proj).norm().item() / g_v4.norm().clamp_min(1e-12).item())
+    assert g_perp_err < 1e-6, f"subspace_ce + detach_rms_scale leaked grad into x_perp! rel_err={g_perp_err:.2e}"
+    # Also verify dominant harmful slot 0 (`u=-0.25`) is pushed DOWN (`dL/dz0 > 0`) and helpful slot 1 (`u=+0.55`) pulled UP (`dL/dz1 < 0`):
+    z_chk = torch.tensor([[2.0, 0.0, 0.0, 0.0]], device=device, requires_grad=True)
+    compute_feature_loss_pregathered(z_chk, u_v4, val_v4, loss_kind="subspace_ce", exp_beta=4.0, l1_norm_eps=0.05).sum().backward()
+    assert float(z_chk.grad[0, 0].item()) > 0.30 and float(z_chk.grad[0, 1].item()) < -0.50 and abs(float(z_chk.grad.sum().item())) < 1e-6
+
+    # Verify `comp_only=True`: when downstream blocks have zero output weights (`wo=0, wdown=0`), `comp_only=False` gives big fake `|u| > 0`
+    # via identity-skip overlap, whereas `comp_only=True` gives EXACT `u == 0.0`!
+    cfg_co = NanoGPT70MConfig(
+        n_layers=4, d_model=64, n_heads=2, head_dim=32, d_ff=128,
+        vocab_size=256, vocab_pad=256, seq_len=16, ce_backend="eager", fused_block_ops=False,
+    )
+    m_co = NanoGPT70M(cfg_co).to(device)
+    with torch.no_grad():
+        for blk in m_co.blocks[2:]:
+            blk.wo.weight.zero_()
+            blk.wdown.weight.zero_()
+    xb_co = torch.randint(0, 240, (4, 16), device=device)
+    yb_co = torch.randint(0, 240, (4, 16), device=device)
+    _, nll_co, int_co, _ = m_co(xb_co, yb_co, return_interm=True)
+    c_skip = CausalAblationJLensController(
+        m_co, device=device, enable_early=False, early_layer=1, anchor_layer=2, active_frac=0.25,
+        pool_size=32, k_dirs=4, window=1, select_mode="greedy_cos", metric="euclidean",
+        j_mode="identity", norm_w_dir=True, coalition_norm=False, live_readout=True, reuse_clean_nll=False,
+        pos_mode="uniform", loss_kind="subspace_ce", detach_rms_scale=True, comp_only=False,
+    )
+    c_comp = CausalAblationJLensController(
+        m_co, device=device, enable_early=False, early_layer=1, anchor_layer=2, active_frac=0.25,
+        pool_size=32, k_dirs=4, window=1, select_mode="greedy_cos", metric="euclidean",
+        j_mode="identity", norm_w_dir=True, coalition_norm=False, live_readout=True, reuse_clean_nll=False,
+        pos_mode="uniform", loss_kind="subspace_ce", detach_rms_scale=True, comp_only=True,
+    )
+    _, _, st_skip = c_skip.compute_loss(m_co, int_co, yb_co, nll_co)
+    aux_comp, _, st_comp = c_comp.compute_loss(m_co, int_co, yb_co, nll_co)
+    assert st_skip["u_anc_abs"] > 0.02, f"Expected identity-skip overlap > 0.02 when comp_only=False, got {st_skip['u_anc_abs']}"
+    assert st_comp["u_anc_abs"] < 1e-6 and abs(float(aux_comp.item())) < 1e-7, (
+        f"comp_only=True leaked identity-skip usefulness: u_anc_abs={st_comp['u_anc_abs']}"
+    )
+    print(f"PASS 19: Verified V4 (`subspace_ce` x_perp leak={g_perp_err:.2e}, `comp_only=True` u_abs={st_comp['u_anc_abs']:.2e} vs skip={st_skip['u_anc_abs']:.4f})!")
     print("ALL VERIFICATION CHECKS PASSED.")
 
 

@@ -373,14 +373,39 @@ class FrozenSoftcapReadout(nn.Module):
         top_ids, _ = self.fast_topk_pool_ids_and_probs(h_2d, pool_size=pool_size, chunk_sz=chunk_sz)
         return top_ids
 
-    def selected_log_probs(self, h_2d: Tensor, ids_2d: Tensor) -> Tensor:
+    def selected_log_probs(self, h_2d: Tensor, ids_2d: Tensor, detach_rms_scale: bool = False) -> Tensor:
         """Differentiable `log_probs(h_2d).gather(-1, ids_2d)` `[N, k]` with O(N*D) saved memory."""
         if not h_2d.is_cuda or self.U_bf16.shape[0] < 1024:
-            return self.log_probs(h_2d).gather(-1, ids_2d)
+            if not detach_rms_scale:
+                return self.log_probs(h_2d).gather(-1, ids_2d)
+            with torch.amp.autocast(device_type=h_2d.device.type, enabled=False):
+                hf = h_2d.float()
+                inv_r = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + self.eps).detach()
+                hn = hf * inv_r * self.norm_w
+                raw = F.linear(hn, self.U)
+                lg = (self.softcap * torch.tanh(raw * (1.0 / self.softcap))) if self.softcap > 0.0 else raw
+                return lg.log_softmax(dim=-1).gather(-1, ids_2d)
         with torch.amp.autocast(device_type=h_2d.device.type, enabled=False):
             hf = h_2d.float()
-            hn = hf * torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + self.eps) * self.norm_w
+            inv_r = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+            if detach_rms_scale:
+                inv_r = inv_r.detach()
+            hn = hf * inv_r * self.norm_w
             return _SelectedSoftcapLinearLogProbsFn.apply(hn, self.U_bf16, ids_2d, self.softcap, 16384)
+
+    def selected_logits(self, h_2d: Tensor, ids_2d: Tensor, detach_rms_scale: bool = False) -> Tensor:
+        """Differentiable softcapped logits `[N, k]` at `ids_2d` in `O(N*k*D)` (zero `50k`-vocab GEMM; zero `x_perp` grad when `detach_rms_scale=True`)."""
+        with torch.amp.autocast(device_type=h_2d.device.type, enabled=False):
+            hf = h_2d.float()
+            inv_r = torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+            if detach_rms_scale:
+                inv_r = inv_r.detach()
+            hn = hf * inv_r * self.norm_w
+            u_sel = self.U[ids_2d]
+            raw = torch.einsum("nd,nkd->nk", hn, u_sel)
+            if self.softcap > 0.0:
+                return self.softcap * torch.tanh((raw * (1.0 / self.softcap)).clamp(-20.0, 20.0))
+            return raw
 
     @torch.no_grad()
     def fast_nograd_target_nll(
@@ -519,9 +544,13 @@ class WorkspaceJLens(nn.Module):
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             return self.readout.fast_topk_pool_ids(self.project_hidden(x.detach()), pool_size=pool_size)
 
-    def selected_log_probs(self, x: Tensor, ids: Tensor) -> Tensor:
+    def selected_log_probs(self, x: Tensor, ids: Tensor, detach_rms_scale: bool = False) -> Tensor:
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
-            return self.readout.selected_log_probs(self.project_hidden(x), ids)
+            return self.readout.selected_log_probs(self.project_hidden(x), ids, detach_rms_scale=detach_rms_scale)
+
+    def selected_logits(self, x: Tensor, ids: Tensor, detach_rms_scale: bool = False) -> Tensor:
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            return self.readout.selected_logits(self.project_hidden(x), ids, detach_rms_scale=detach_rms_scale)
 
     @torch.no_grad()
     def candidate_vectors(self, ids: Tensor, metric: str = "cov") -> tuple[Tensor, Tensor, Tensor]:
@@ -927,6 +956,8 @@ def compute_feature_loss_pregathered(
     bystander_tau: float = 0.0,
     bystander_w: float = 0.0,
     bystander_unscaled: bool = False,
+    center_u: bool = False,
+    l1_norm_eps: float = 0.0,
 ) -> Tensor:
     with torch.amp.autocast(device_type=lq_sel.device.type, enabled=False):
         w = torch.where(valid, weights.detach().float(), torch.zeros_like(weights, dtype=torch.float32))
@@ -934,6 +965,38 @@ def compute_feature_loss_pregathered(
 
         if loss_kind == "signed_raw":
             return -(w * lq_f).sum(dim=-1)
+
+        if loss_kind == "signed_raw_clamped":
+            w_eff = w.clamp(-5.0, 5.0)
+            if center_u:
+                n_v = valid.float().sum(dim=-1, keepdim=True)
+                u_bar = w_eff.sum(dim=-1, keepdim=True) / n_v.clamp_min(1.0)
+                w_eff = torch.where(valid & (n_v > 1.5), w_eff - u_bar, torch.zeros_like(w_eff))
+            if l1_norm_eps > 0.0:
+                w_eff = w_eff / (w_eff.abs().sum(dim=-1, keepdim=True) + float(l1_norm_eps))
+            return -(w_eff * lq_f.clamp(min=-10.0)).sum(dim=-1)
+
+        if loss_kind == "subspace_ce":
+            # `lq_sel` is softcapped candidate logits `z_sel` `[N, k]`: k-way Boltzmann target over above-mean candidates!
+            # Guarantees 0.0 gradient on all 50,296 unprobed tokens (incl. unprobed `y_gold`), >= 0 loss, & 0 sign inversion.
+            u_c = torch.where(valid, w.clamp(-5.0, 5.0), torch.zeros_like(w))
+            n_v = valid.float().sum(dim=-1, keepdim=True)
+            u_bar = u_c.sum(dim=-1, keepdim=True) / n_v.clamp_min(1.0)
+            adv_pos = torch.where(valid & (n_v > 1.5), F.relu(u_c - u_bar), torch.zeros_like(u_c))
+            if exp_beta > 0.0:
+                z_e = exp_beta * adv_pos
+                z_c = z_e.clamp_max(3.6)
+                adv_pos = torch.where(
+                    adv_pos > 0.0,
+                    (torch.expm1(z_c) + math.exp(3.6) * (z_e - z_c)) * (1.0 / exp_beta),
+                    adv_pos,
+                )
+            eps_fl = float(l1_norm_eps) if l1_norm_eps > 0.0 else 0.05
+            w_tgt = adv_pos / (adv_pos.sum(dim=-1, keepdim=True) + eps_fl)
+            z_masked = torch.where(n_v > 0.5, lq_f.masked_fill(~valid, -1e9), torch.zeros_like(lq_f))
+            lq_sub = F.log_softmax(z_masked, dim=-1)
+            lq_sub = torch.where(valid & (n_v > 1.5), lq_sub, torch.zeros_like(lq_sub))
+            return -(w_tgt * lq_sub).sum(dim=-1)
 
         if loss_kind == "exp_unlikelihood":
             u_tilde = compute_effective_feature_weights(
@@ -1001,12 +1064,14 @@ def compute_feature_loss(
     bystander_tau: float = 0.0,
     bystander_w: float = 0.0,
     bystander_unscaled: bool = False,
+    center_u: bool = False,
+    l1_norm_eps: float = 0.0,
 ) -> Tensor:
     lq_sel = logq.float().gather(-1, ids)
     return compute_feature_loss_pregathered(
         lq_sel, weights, valid, loss_kind=loss_kind, exp_beta=exp_beta,
         exp_norm=exp_norm, bystander_tau=bystander_tau, bystander_w=bystander_w,
-        bystander_unscaled=bystander_unscaled,
+        bystander_unscaled=bystander_unscaled, center_u=center_u, l1_norm_eps=l1_norm_eps,
     )
 
 
@@ -1290,6 +1355,10 @@ class CausalAblationJLensController:
         unigram_path: Path | str | None = None,
         jac_samples: int = 16,
         detach_prev: bool = False,
+        comp_only: bool = False,
+        detach_rms_scale: bool = False,
+        center_u: bool = False,
+        l1_norm_eps: float = 0.0,
         ridge: float = 0.10,
         ema: float = 0.50,
         pos_chunk_sz: int = 8192,
@@ -1341,6 +1410,10 @@ class CausalAblationJLensController:
         self.shared_w8_k_vocab  = min(int(shared_w8_k_vocab), v_lim)
         self.jac_samples        = max(2, int(jac_samples))
         self.detach_prev        = detach_prev
+        self.comp_only          = bool(comp_only)
+        self.detach_rms_scale   = bool(detach_rms_scale)
+        self.center_u           = bool(center_u)
+        self.l1_norm_eps        = float(l1_norm_eps)
         self.ridge              = ridge
         self.ema                = ema
         self.pos_chunk_sz       = pos_chunk_sz
@@ -1524,13 +1597,20 @@ class CausalAblationJLensController:
         ear_flops = n_ear_blk * (ear_tok * blk_lin_2n + 4.0 * ear_tok * (0.5 * T + 1) * D)
 
         j_mat_cost = 0.0 if self.j_mode == "identity" else (D * D)
-        # 4 readout GEMMs per active layer: topk_pool (2NDV) + selected fwd (2NDV) + bwd recompute (2NDV) + bwd dgrad (2NDV) = 8NDV
-        ro_anc = 2.0 * (anc_tok * D * V) + 6.0 * (n_act * j_mat_cost) + 8.0 * (n_act * D * V)
-        ro_ear = (2.0 * (ear_tok * (j_mat_cost + D * V)) + 6.0 * (n_act * j_mat_cost) + 8.0 * (n_act * D * V)) if self.enable_early else 0.0
+        k_f = float(self.k_dirs)
+        if self.loss_kind == "subspace_ce" and self.gold_w <= 0.0:
+            # `subspace_ce` skips the 3 differentiable `50k`-vocab GEMMs (`selected_logits` is `O(N*k*D)`): only 1 `topk_pool` GEMM!
+            ro_anc = 2.0 * (anc_tok * D * V) + 4.0 * (n_act * j_mat_cost) + 2.0 * (n_act * D * V) + 6.0 * (n_act * k_f * D)
+            ro_ear = (
+                2.0 * (ear_tok * (j_mat_cost + D * V)) + 4.0 * (n_act * j_mat_cost) + 2.0 * (n_act * D * V) + 6.0 * (n_act * k_f * D)
+            ) if self.enable_early else 0.0
+        else:
+            # 4 readout GEMMs per active layer: topk_pool (2NDV) + selected fwd (2NDV) + bwd recompute (2NDV) + bwd dgrad (2NDV) = 8NDV
+            ro_anc = 2.0 * (anc_tok * D * V) + 6.0 * (n_act * j_mat_cost) + 8.0 * (n_act * D * V)
+            ro_ear = (2.0 * (ear_tok * (j_mat_cost + D * V)) + 6.0 * (n_act * j_mat_cost) + 8.0 * (n_act * D * V)) if self.enable_early else 0.0
 
         # `select_diverse_from_pool` + joint oblique Gram (previously uncounted):
         M_p = float(min(self.pool_size, V))
-        k_f = float(self.k_dirs)
         n_sel_layers = 2.0 if self.enable_early else 1.0
         sel_uj   = 0.0 if self.j_mode == "identity" else (2.0 * n_act * M_p * D * D)
         sel_sig  = (2.0 * n_act * M_p * D * D) if self.metric == "cov" else 0.0
@@ -1787,6 +1867,10 @@ class CausalAblationJLensController:
                 fin_c = adv_fn(
                     anc_blocks, kv_anc, h_win_c, pos_each[s:e], raw_model.cos, raw_model.sin, kv_slot=kv_slot[s:e]
                 )
+                if self.comp_only:
+                    # Isolate downstream circuit computation `Delta_{anc..L}(probes_c)`: preserve clean identity skip `x_clean -> x_L`!
+                    fin_c = fin_c.clone()
+                    fin_c[:, :, 0, :] = fin_c[:, :, 0, :] + (h_clean_c[:, 0:1, :] - probes_c).to(fin_c.dtype)
                 y_win_c  = yb[b_each[s:e, None], win_idx_c]
                 flat_fin = fin_c.reshape(-1, self.cfg.d_model)
                 flat_y   = y_win_c[:, None, :].expand(nc, P_anc, W).reshape(-1)
@@ -1818,17 +1902,20 @@ class CausalAblationJLensController:
             usable_a = torch.cat(usable_a_parts, dim=0)
 
         y_gold = yb[b_each, pos_each]
-        if self.gold_w > 0.0:
+        if self.loss_kind == "subspace_ce" and self.gold_w <= 0.0:
+            lq_sel_anc = lens_anc.selected_logits(x_anc_live, ids_a, detach_rms_scale=self.detach_rms_scale)
+            gold_vec   = None
+        elif self.gold_w > 0.0:
             ids_plus_gold = torch.cat([ids_a, y_gold.unsqueeze(1)], dim=1)
-            lq_all_anc    = lens_anc.selected_log_probs(x_anc_live, ids_plus_gold)
+            lq_all_anc    = lens_anc.selected_log_probs(x_anc_live, ids_plus_gold, detach_rms_scale=self.detach_rms_scale)
             lq_sel_anc    = lq_all_anc[:, :k]
             lq_gold_anc   = lq_all_anc[:, k]
             gold_vec      = -float(self.gold_w) * lq_gold_anc.float() * (y_gold != EOT_TOKEN).float()
         else:
-            lq_sel_anc    = lens_anc.selected_log_probs(x_anc_live, ids_a)
+            lq_sel_anc    = lens_anc.selected_log_probs(x_anc_live, ids_a, detach_rms_scale=self.detach_rms_scale)
             gold_vec      = None
 
-        u_cl_lim = 5.0 if self.loss_kind == "exp_unlikelihood" else 0.6
+        u_cl_lim = 5.0 if self.loss_kind in ("exp_unlikelihood", "signed_raw_clamped", "subspace_ce") else 0.6
         u_abs_cl = u_anc.clamp(-u_cl_lim, u_cl_lim).abs()
         if self.bystander_rel_tau > 0.0:
             mean_ul = float((u_abs_cl * usable_a.float()).sum().item()) / max(1.0, float(usable_a.float().sum().item()))
@@ -1839,7 +1926,7 @@ class CausalAblationJLensController:
         vec_anc = compute_feature_loss_pregathered(
             lq_sel_anc, u_anc, usable_a, loss_kind=self.loss_kind, exp_beta=self.exp_beta,
             exp_norm=self.exp_norm, bystander_tau=tau_eff, bystander_w=self.bystander_w,
-            bystander_unscaled=self.bystander_unscaled,
+            bystander_unscaled=self.bystander_unscaled, center_u=self.center_u, l1_norm_eps=self.l1_norm_eps,
         )
         if gold_vec is not None:
             vec_anc = vec_anc + gold_vec
@@ -2042,16 +2129,22 @@ class CausalAblationJLensController:
                         ear_blocks, kv_ear, probes_ec.unsqueeze(2), pos_each[s:e],
                         raw_model.cos, raw_model.sin, kv_slot=kv_slot[s:e],
                     ).squeeze(2)
+                    if self.comp_only:
+                        at_anc_c = at_anc_c + (x_ear_live[s:e].detach().unsqueeze(1) - probes_ec).to(at_anc_c.dtype)
 
                     with torch.amp.autocast(device_type=yb.device.type, enabled=False):
                         at_anc_h = lens_anc.project_hidden(at_anc_c.reshape(nc * P_ear, self.cfg.d_model))
                     ids_ac = ids_a[s:e].unsqueeze(1).expand(nc, P_ear, k).reshape(nc * P_ear, k)
                     ut_c   = u_anc_target[s:e].unsqueeze(1).expand(nc, P_ear, k).reshape(nc * P_ear, k)
                     usa_ac = usable_a[s:e].unsqueeze(1).expand(nc, P_ear, k).reshape(nc * P_ear, k)
-                    lq_ec  = self.readout.fast_nograd_selected_logprobs(at_anc_h, ids_ac)
+                    if self.loss_kind == "subspace_ce":
+                        lq_ec = self.readout.selected_logits(at_anc_h, ids_ac, detach_rms_scale=True)
+                    else:
+                        lq_ec = self.readout.fast_nograd_selected_logprobs(at_anc_h, ids_ac)
                     sc_ec  = compute_feature_loss_pregathered(
                         lq_ec, ut_c, usa_ac, loss_kind=self.loss_kind,
                         exp_beta=0.0, exp_norm=False, bystander_tau=0.0, bystander_w=0.0,
+                        center_u=self.center_u, l1_norm_eps=self.l1_norm_eps,
                     ).view(nc, P_ear)
 
                     raw_u_ec = sc_ec[:, 1 : k + 1] - sc_ec[:, 0:1]
@@ -2064,18 +2157,21 @@ class CausalAblationJLensController:
                 u_ear_abs = float(u_ear.abs().mean().item())
                 del kv_ear
 
-            u_cl_e = 5.0 if self.loss_kind == "exp_unlikelihood" else 0.6
+            u_cl_e = 5.0 if self.loss_kind in ("exp_unlikelihood", "signed_raw_clamped", "subspace_ce") else 0.6
             if self.bystander_rel_tau > 0.0:
                 mean_ue = float((u_ear.clamp(-u_cl_e, u_cl_e).abs() * usable_e.float()).sum().item()) / max(1.0, float(usable_e.float().sum().item()))
                 tau_ear_eff = max(self.bystander_tau, self.bystander_rel_tau * mean_ue)
             else:
                 tau_ear_eff = self.bystander_tau
 
-            lq_sel_ear     = lens_ear.selected_log_probs(x_ear_live, ids_e)
+            if self.loss_kind == "subspace_ce":
+                lq_sel_ear = lens_ear.selected_logits(x_ear_live, ids_e, detach_rms_scale=self.detach_rms_scale)
+            else:
+                lq_sel_ear = lens_ear.selected_log_probs(x_ear_live, ids_e, detach_rms_scale=self.detach_rms_scale)
             vec_ear        = compute_feature_loss_pregathered(
                 lq_sel_ear, u_ear, usable_e, loss_kind=self.loss_kind, exp_beta=self.exp_beta,
                 exp_norm=self.exp_norm, bystander_tau=tau_ear_eff, bystander_w=self.bystander_w,
-                bystander_unscaled=self.bystander_unscaled,
+                bystander_unscaled=self.bystander_unscaled, center_u=self.center_u, l1_norm_eps=self.l1_norm_eps,
             )
             loss_ear_mean  = vec_ear.mean()
             loss_ear_batch = vec_ear.sum() * inv_m_tot

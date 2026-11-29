@@ -188,8 +188,12 @@ def main():
     ap.add_argument("--abl-live-readout", type=int, default=0)
     ap.add_argument("--abl-reuse-clean-nll", type=int, default=0)
     ap.add_argument("--abl-jac-samples", type=int, default=16)
-    ap.add_argument("--abl-loss-kind", default="superpos_unlikelihood", choices=["superpos_unlikelihood", "unlikelihood", "signed_raw", "exp_signed_clamped", "exp_unlikelihood"])
+    ap.add_argument("--abl-loss-kind", default="superpos_unlikelihood", choices=["superpos_unlikelihood", "unlikelihood", "signed_raw", "signed_raw_clamped", "subspace_ce", "exp_signed_clamped", "exp_unlikelihood"])
     ap.add_argument("--abl-reduction", default="batch_sum", choices=["batch_sum", "active_mean"], help="batch_sum: sum/(B*T); active_mean: mean over probed tokens (1/N_act)")
+    ap.add_argument("--abl-comp-only", type=int, default=0, help="Isolate downstream sublayer computation Delta(x_abl) without direct identity-skip cheat")
+    ap.add_argument("--abl-detach-rms-scale", type=int, default=0, help="Detach RMSNorm scale in J-Lens readout so grad stays strictly in span(w_1..w_k) and leaves x_perp untouched")
+    ap.add_argument("--abl-center-u", type=int, default=0, help="Mean-center u_i across valid k slots per token (sum_i a_i == 0)")
+    ap.add_argument("--abl-l1-norm-eps", type=float, default=0.0, help="If >0, normalize per-token feature weights by sum(|w_i|) + eps so per-token leverage <= 1")
     ap.add_argument("--abl-exp-beta", type=float, default=0.0)
     ap.add_argument("--abl-exp-norm", type=int, default=1)
     ap.add_argument("--abl-bystander-tau", type=float, default=0.0)
@@ -318,6 +322,10 @@ def main():
             unigram_path=data_dir / "unigram_counts_50432.npy",
             jac_samples=args.abl_jac_samples,
             detach_prev=bool(args.abl_detach_prev),
+            comp_only=bool(args.abl_comp_only),
+            detach_rms_scale=bool(args.abl_detach_rms_scale),
+            center_u=bool(args.abl_center_u),
+            l1_norm_eps=args.abl_l1_norm_eps,
             ema=args.abl_ema,
             seed=args.seed,
         )
@@ -360,6 +368,10 @@ def main():
             "abl_reuse_clean_nll": args.abl_reuse_clean_nll,
             "abl_loss_kind": args.abl_loss_kind,
             "abl_reduction": args.abl_reduction,
+            "abl_comp_only": args.abl_comp_only,
+            "abl_detach_rms_scale": args.abl_detach_rms_scale,
+            "abl_center_u": args.abl_center_u,
+            "abl_l1_norm_eps": args.abl_l1_norm_eps,
             "abl_pos_mode": args.abl_pos_mode,
             "abl_exp_beta": args.abl_exp_beta,
             "abl_bystander_tau": args.abl_bystander_tau,
