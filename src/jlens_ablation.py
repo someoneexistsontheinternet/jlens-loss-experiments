@@ -1032,8 +1032,9 @@ def compute_feature_loss_pregathered(
                 w_eff = w_eff / (w_eff.abs().sum(dim=-1, keepdim=True) + float(l1_norm_eps))
             return -(w_eff * lq_f.clamp(min=-10.0)).sum(dim=-1)
 
-        if loss_kind == "subspace_ce":
-            # `lq_sel` is softcapped candidate logits `z_sel` `[N, k]`: k-way Boltzmann target over above-mean candidates!
+        if loss_kind in ("subspace_ce", "signed_subspace_ce"):
+            # `lq_sel` is softcapped candidate logits `z_sel` `[N, k]`: k-way Boltzmann target over above-mean candidates,
+            # plus explicit proportional saboteur unlikelihood `-w_neg * log(1 - p_sub)` when `loss_kind == "signed_subspace_ce"`!
             # Guarantees 0.0 gradient on all 50,296 unprobed tokens (incl. unprobed `y_gold`), >= 0 loss, & 0 sign inversion.
             u_c = torch.where(valid, w.clamp(-5.0, 5.0), torch.zeros_like(w))
             n_v = valid.float().sum(dim=-1, keepdim=True)
@@ -1051,8 +1052,14 @@ def compute_feature_loss_pregathered(
             w_tgt = adv_pos / (adv_pos.sum(dim=-1, keepdim=True) + eps_fl)
             z_masked = torch.where(n_v > 0.5, lq_f.masked_fill(~valid, -1e9), torch.zeros_like(lq_f))
             lq_sub = F.log_softmax(z_masked, dim=-1)
-            lq_sub = torch.where(valid & (n_v > 1.5), lq_sub, torch.zeros_like(lq_sub))
-            return -(w_tgt * lq_sub).sum(dim=-1)
+            pos_sub = -(w_tgt * torch.where(valid & (n_v > 1.5), lq_sub, torch.zeros_like(lq_sub))).sum(dim=-1)
+            if loss_kind == "subspace_ce":
+                return pos_sub
+            u_neg_raw = torch.where(valid & (n_v > 1.5), F.relu(-u_c), torch.zeros_like(u_c))
+            w_neg = u_neg_raw / (u_c.abs().sum(dim=-1, keepdim=True) + eps_fl)
+            p_sub = lq_sub.exp().clamp(0.0, 1.0 - 1e-7)
+            unlik_sub = torch.where(valid & (n_v > 1.5), -torch.log1p(-p_sub), torch.zeros_like(p_sub))
+            return pos_sub + (w_neg * unlik_sub).sum(dim=-1)
 
         if loss_kind == "exp_unlikelihood":
             u_tilde = compute_effective_feature_weights(
@@ -1415,6 +1422,7 @@ class CausalAblationJLensController:
         comp_j_delta: bool = False,
         detach_rms_scale: bool = False,
         protect_gold: bool = False,
+        sub_signed_alpha: float = 0.5,
         center_u: bool = False,
         l1_norm_eps: float = 0.0,
         ridge: float = 0.10,
@@ -1475,6 +1483,7 @@ class CausalAblationJLensController:
         self.comp_j_delta       = bool(comp_j_delta)
         self.detach_rms_scale   = bool(detach_rms_scale)
         self.protect_gold       = bool(protect_gold)
+        self.sub_signed_alpha   = float(sub_signed_alpha)
         self.center_u           = bool(center_u)
         self.l1_norm_eps        = float(l1_norm_eps)
         self.ridge              = ridge
@@ -1670,16 +1679,17 @@ class CausalAblationJLensController:
 
         j_mat_cost = 0.0 if self.j_mode == "identity" else (D * D)
         k_f = float(self.k_dirs)
-        if self.loss_kind == "subspace_ce" and self.gold_w <= 0.0:
-            # `subspace_ce` skips the 3 differentiable `50k`-vocab GEMMs (`selected_logits` is `O(N*k*D)`): only 1 `topk_pool` GEMM!
+        if self.loss_kind in ("subspace_ce", "signed_subspace_ce") and self.gold_w <= 0.0:
+            # `subspace_ce` / `signed_subspace_ce` skip the 3 differentiable `50k`-vocab GEMMs (`selected_logits` is `O(N*k*D)`):
             ro_anc = 2.0 * (anc_tok * D * V) + 4.0 * (n_act * j_mat_cost) + 2.0 * (n_act * D * V) + 6.0 * (n_act * k_f * D)
             ro_ear = (
                 2.0 * (ear_tok * (j_mat_cost + D * V)) + 4.0 * (n_act * j_mat_cost) + 2.0 * (n_act * D * V) + 6.0 * (n_act * k_f * D)
             ) if self.enable_early else 0.0
         else:
             # 4 readout GEMMs per active layer: topk_pool (2NDV) + selected fwd (2NDV) + bwd recompute (2NDV) + bwd dgrad (2NDV) = 8NDV
-            ro_anc = 2.0 * (anc_tok * D * V) + 6.0 * (n_act * j_mat_cost) + 8.0 * (n_act * D * V)
-            ro_ear = (2.0 * (ear_tok * (j_mat_cost + D * V)) + 6.0 * (n_act * j_mat_cost) + 8.0 * (n_act * D * V)) if self.enable_early else 0.0
+            hyb_sub = (6.0 * (n_act * k_f * D)) if self.loss_kind == "hybrid_sub_signed" else 0.0
+            ro_anc = 2.0 * (anc_tok * D * V) + 6.0 * (n_act * j_mat_cost) + 8.0 * (n_act * D * V) + hyb_sub
+            ro_ear = (2.0 * (ear_tok * (j_mat_cost + D * V)) + 6.0 * (n_act * j_mat_cost) + 8.0 * (n_act * D * V) + hyb_sub) if self.enable_early else 0.0
 
         # `select_diverse_from_pool` + joint oblique Gram (previously uncounted):
         M_p = float(min(self.pool_size, V))
@@ -2002,22 +2012,7 @@ class CausalAblationJLensController:
                 (y_gold != EOT_TOKEN) & (~gold_pos_a), y_gold, torch.full_like(y_gold, -1)
             )
 
-        if self.loss_kind == "subspace_ce" and self.gold_w <= 0.0:
-            lq_sel_anc = lens_anc.selected_logits(x_anc_live, ids_a, detach_rms_scale=self.detach_rms_scale)
-            gold_vec   = None
-        elif self.gold_w > 0.0:
-            ids_plus_gold = torch.cat([ids_a, y_gold.unsqueeze(1)], dim=1)
-            lq_all_anc    = lens_anc.selected_log_probs(x_anc_live, ids_plus_gold, detach_rms_scale=self.detach_rms_scale)
-            lq_sel_anc    = lq_all_anc[:, :k]
-            lq_gold_anc   = lq_all_anc[:, k]
-            gold_vec      = -float(self.gold_w) * lq_gold_anc.float() * (y_gold != EOT_TOKEN).float()
-        else:
-            lq_sel_anc = lens_anc.selected_log_probs(
-                x_anc_live, ids_a, detach_rms_scale=self.detach_rms_scale, excl_gold_ids=excl_gold_a
-            )
-            gold_vec   = None
-
-        u_cl_lim = 5.0 if self.loss_kind in ("exp_unlikelihood", "signed_raw_clamped", "subspace_ce") else 0.6
+        u_cl_lim = 5.0 if self.loss_kind in ("exp_unlikelihood", "signed_raw_clamped", "subspace_ce", "signed_subspace_ce", "hybrid_sub_signed") else 0.6
         u_abs_cl = u_anc.clamp(-u_cl_lim, u_cl_lim).abs()
         if self.bystander_rel_tau > 0.0:
             mean_ul = float((u_abs_cl * usable_a.float()).sum().item()) / max(1.0, float(usable_a.float().sum().item()))
@@ -2025,11 +2020,45 @@ class CausalAblationJLensController:
         else:
             tau_eff = self.bystander_tau
 
-        vec_anc = compute_feature_loss_pregathered(
-            lq_sel_anc, u_anc_loss, usa_loss_a, loss_kind=self.loss_kind, exp_beta=self.exp_beta,
-            exp_norm=self.exp_norm, bystander_tau=tau_eff, bystander_w=self.bystander_w,
-            bystander_unscaled=self.bystander_unscaled, center_u=self.center_u, l1_norm_eps=self.l1_norm_eps,
-        )
+        if self.loss_kind == "hybrid_sub_signed":
+            # Exact unified synthesis of V4.2 (`subspace_ce` with `detach_rms_scale=True` -> 0.0 `x_perp` leak)
+            # + V4.1 (`signed_raw_clamped` with sphere-tangential `detach_rms_scale=False` -> 0.0 radial `||x||` blowup)!
+            z_sub_a  = lens_anc.selected_logits(x_anc_live, ids_a, detach_rms_scale=True)
+            lq_sgn_a = lens_anc.selected_log_probs(
+                x_anc_live, ids_a, detach_rms_scale=False, excl_gold_ids=excl_gold_a
+            )
+            vec_sub_a = compute_feature_loss_pregathered(
+                z_sub_a, u_anc_loss, usa_loss_a, loss_kind="subspace_ce",
+                exp_beta=self.exp_beta, l1_norm_eps=self.l1_norm_eps,
+            )
+            vec_sgn_a = compute_feature_loss_pregathered(
+                lq_sgn_a, u_anc_loss, usa_loss_a, loss_kind="signed_raw_clamped",
+                exp_beta=0.0, center_u=self.center_u, l1_norm_eps=self.l1_norm_eps,
+            )
+            al = float(self.sub_signed_alpha)
+            vec_anc = (1.0 - al) * vec_sub_a + al * vec_sgn_a
+            gold_vec = None
+        else:
+            if self.loss_kind in ("subspace_ce", "signed_subspace_ce") and self.gold_w <= 0.0:
+                lq_sel_anc = lens_anc.selected_logits(x_anc_live, ids_a, detach_rms_scale=self.detach_rms_scale)
+                gold_vec   = None
+            elif self.gold_w > 0.0:
+                ids_plus_gold = torch.cat([ids_a, y_gold.unsqueeze(1)], dim=1)
+                lq_all_anc    = lens_anc.selected_log_probs(x_anc_live, ids_plus_gold, detach_rms_scale=self.detach_rms_scale)
+                lq_sel_anc    = lq_all_anc[:, :k]
+                lq_gold_anc   = lq_all_anc[:, k]
+                gold_vec      = -float(self.gold_w) * lq_gold_anc.float() * (y_gold != EOT_TOKEN).float()
+            else:
+                lq_sel_anc = lens_anc.selected_log_probs(
+                    x_anc_live, ids_a, detach_rms_scale=self.detach_rms_scale, excl_gold_ids=excl_gold_a
+                )
+                gold_vec   = None
+
+            vec_anc = compute_feature_loss_pregathered(
+                lq_sel_anc, u_anc_loss, usa_loss_a, loss_kind=self.loss_kind, exp_beta=self.exp_beta,
+                exp_norm=self.exp_norm, bystander_tau=tau_eff, bystander_w=self.bystander_w,
+                bystander_unscaled=self.bystander_unscaled, center_u=self.center_u, l1_norm_eps=self.l1_norm_eps,
+            )
         if gold_vec is not None:
             vec_anc = vec_anc + gold_vec
         bys_mask_a = (u_abs_cl < tau_eff) & usable_a if tau_eff > 0.0 else torch.zeros_like(usable_a)
@@ -2195,7 +2224,9 @@ class CausalAblationJLensController:
 
                 # Compute fixed anchor target weights BEFORE `hop_norm` so bystander `tau` is evaluated in true nat units
                 # and `sc_ec` never double-exponentiates `exp_beta` or double-normalizes `l1_norm_eps`!
-                is_direct_nll_sc = self.loss_kind in ("signed_raw", "signed_raw_clamped", "subspace_ce")
+                is_direct_nll_sc = self.loss_kind in (
+                    "signed_raw", "signed_raw_clamped", "subspace_ce", "signed_subspace_ce", "hybrid_sub_signed"
+                )
                 if self.loss_kind in ("exp_signed_clamped", "exp_unlikelihood"):
                     is_eul = (self.loss_kind == "exp_unlikelihood")
                     u_cl_a = 5.0 if is_eul else 0.6
@@ -2279,7 +2310,7 @@ class CausalAblationJLensController:
                 u_ear_abs = float(u_ear.abs().mean().item())
                 del kv_ear
 
-            u_cl_e = 5.0 if self.loss_kind in ("exp_unlikelihood", "signed_raw_clamped", "subspace_ce") else 0.6
+            u_cl_e = 5.0 if self.loss_kind in ("exp_unlikelihood", "signed_raw_clamped", "subspace_ce", "signed_subspace_ce", "hybrid_sub_signed") else 0.6
             if self.bystander_rel_tau > 0.0:
                 mean_ue = float((u_ear.clamp(-u_cl_e, u_cl_e).abs() * usable_e.float()).sum().item()) / max(1.0, float(usable_e.float().sum().item()))
                 tau_ear_eff = max(self.bystander_tau, self.bystander_rel_tau * mean_ue)
@@ -2299,17 +2330,33 @@ class CausalAblationJLensController:
                     (yg_ear != EOT_TOKEN) & (~gold_pos_e), yg_ear, torch.full_like(yg_ear, -1)
                 )
 
-            if self.loss_kind == "subspace_ce":
-                lq_sel_ear = lens_ear.selected_logits(x_ear_live, ids_e, detach_rms_scale=self.detach_rms_scale)
-            else:
-                lq_sel_ear = lens_ear.selected_log_probs(
-                    x_ear_live, ids_e, detach_rms_scale=self.detach_rms_scale, excl_gold_ids=excl_gold_e
+            if self.loss_kind == "hybrid_sub_signed":
+                z_sub_e  = lens_ear.selected_logits(x_ear_live, ids_e, detach_rms_scale=True)
+                lq_sgn_e = lens_ear.selected_log_probs(
+                    x_ear_live, ids_e, detach_rms_scale=False, excl_gold_ids=excl_gold_e
                 )
-            vec_ear        = compute_feature_loss_pregathered(
-                lq_sel_ear, u_ear_loss, usa_loss_e, loss_kind=self.loss_kind, exp_beta=self.exp_beta,
-                exp_norm=self.exp_norm, bystander_tau=tau_ear_eff, bystander_w=self.bystander_w,
-                bystander_unscaled=self.bystander_unscaled, center_u=self.center_u, l1_norm_eps=self.l1_norm_eps,
-            )
+                vec_sub_e = compute_feature_loss_pregathered(
+                    z_sub_e, u_ear_loss, usa_loss_e, loss_kind="subspace_ce",
+                    exp_beta=self.exp_beta, l1_norm_eps=self.l1_norm_eps,
+                )
+                vec_sgn_e = compute_feature_loss_pregathered(
+                    lq_sgn_e, u_ear_loss, usa_loss_e, loss_kind="signed_raw_clamped",
+                    exp_beta=0.0, center_u=self.center_u, l1_norm_eps=self.l1_norm_eps,
+                )
+                al_e = float(self.sub_signed_alpha)
+                vec_ear = (1.0 - al_e) * vec_sub_e + al_e * vec_sgn_e
+            else:
+                if self.loss_kind in ("subspace_ce", "signed_subspace_ce"):
+                    lq_sel_ear = lens_ear.selected_logits(x_ear_live, ids_e, detach_rms_scale=self.detach_rms_scale)
+                else:
+                    lq_sel_ear = lens_ear.selected_log_probs(
+                        x_ear_live, ids_e, detach_rms_scale=self.detach_rms_scale, excl_gold_ids=excl_gold_e
+                    )
+                vec_ear = compute_feature_loss_pregathered(
+                    lq_sel_ear, u_ear_loss, usa_loss_e, loss_kind=self.loss_kind, exp_beta=self.exp_beta,
+                    exp_norm=self.exp_norm, bystander_tau=tau_ear_eff, bystander_w=self.bystander_w,
+                    bystander_unscaled=self.bystander_unscaled, center_u=self.center_u, l1_norm_eps=self.l1_norm_eps,
+                )
             loss_ear_mean  = vec_ear.mean()
             loss_ear_batch = vec_ear.sum() * inv_m_tot
 

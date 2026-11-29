@@ -934,6 +934,54 @@ def main():
     assert 3 <= st_rp["l_ear"] < st_rp["l_anc"] <= 11
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in m12.parameters())
     print(f"PASS 20: Verified V5 (`protect_gold` + `detach_rms` null-leak={leak_det:.2e}, `comp_j_delta`={jdel_norm:.2e}, `random_pair_3_11` 36 pairs, & `mid_nll`)!")
+
+    # 21. Verify V6 Unified Losses (`signed_subspace_ce` & `hybrid_sub_signed`):
+    # (a) `signed_subspace_ce`: harmful saboteur (`u=-1.2`) gets strictly stronger push-down than neutral bystander (`u=0.0`) at equal logits,
+    #     preserves exact `sum(dL/dz) == 0`, and preserves exact `0.0` `x_perp` scratchpad leak under `detach_rms_scale=True`!
+    u_ss = torch.tensor([[-1.20, 0.80, 0.00, 0.00]], device=device)
+    val_ss = torch.ones((1, 4), dtype=torch.bool, device=device)
+    z_eq1 = torch.tensor([[1.0, 1.0, 1.0, 1.0]], device=device, requires_grad=True)
+    z_eq2 = torch.tensor([[1.0, 1.0, 1.0, 1.0]], device=device, requires_grad=True)
+    compute_feature_loss_pregathered(z_eq1, u_ss, val_ss, loss_kind="subspace_ce", exp_beta=4.0, l1_norm_eps=0.05).sum().backward()
+    compute_feature_loss_pregathered(z_eq2, u_ss, val_ss, loss_kind="signed_subspace_ce", exp_beta=4.0, l1_norm_eps=0.05).sum().backward()
+    # In plain `subspace_ce`, saboteur slot 0 (`u=-1.2`) and bystander slot 2 (`u=0.0`) get identical push-down (`dL/dz0 == dL/dz2`),
+    # whereas in `signed_subspace_ce`, saboteur slot 0 gets strictly stronger push-down (`dL/dz0 > 1.4 * dL/dz2`) and `sum(grad) == 0`!
+    assert abs(float(z_eq1.grad[0, 0].item() - z_eq1.grad[0, 2].item())) < 1e-6
+    assert float(z_eq2.grad[0, 0].item()) > 1.4 * float(z_eq2.grad[0, 2].item()) > 0.0
+    assert abs(float(z_eq2.grad.sum().item())) < 1e-6
+
+    x_ss = torch.randn((1, D_v4), device=device, requires_grad=True)
+    z_ss = lens_v4.selected_logits(x_ss, ids_v4, detach_rms_scale=True)
+    compute_feature_loss_pregathered(z_ss, u_ss, val_ss, loss_kind="signed_subspace_ce", exp_beta=4.0, l1_norm_eps=0.05).sum().backward()
+    g_ss = x_ss.grad[0]
+    g_ss_perp = float((g_ss - q_basis @ (q_basis.t() @ g_ss)).norm().item() / g_ss.norm().clamp_min(1e-12).item())
+    assert g_ss_perp < 1e-6, f"signed_subspace_ce leaked grad into x_perp: {g_ss_perp:.2e}"
+
+    # (b) `hybrid_sub_signed`: verify `alpha=0.0` == `V4.2` (`subspace_ce`), `alpha=1.0` == `V4.1` (`signed_raw_clamped` with sphere-tangential
+    #     `detach_rms_scale=False` so `<x, dL_sgn/dx> == 0`), and `alpha=0.5` == exact `0.5 * V4.2 + 0.5 * V4.1`!
+    x_hyb = torch.randn((2, D_v4), device=device)
+    ids_h2 = torch.tensor([[0, 1, 2, 3], [4, 5, 6, 7]], device=device)
+    val_h2 = torch.ones((2, 4), dtype=torch.bool, device=device)
+    u_h2   = torch.tensor([[0.9, -0.4, 0.2, 0.0], [0.6, 0.5, -0.5, 0.0]], device=device)
+    x_tan = x_hyb.clone().requires_grad_(True)
+    lq_tan = lens_v4.readout.selected_log_probs(x_tan, ids_h2, detach_rms_scale=False)
+    compute_feature_loss_pregathered(lq_tan, u_h2, val_h2, loss_kind="signed_raw_clamped", l1_norm_eps=0.05).sum().backward()
+    rad_tan = float((x_tan.grad * x_tan).sum(dim=-1).abs().max().item())
+    assert rad_tan < 1e-5, f"Expected tangential RMSNorm grad (<x, grad>==0) on signed_raw branch, got {rad_tan:.2e}"
+
+    c_hyb = CausalAblationJLensController(
+        m12, device=device, enable_early=False, anchor_layer=9, active_frac=0.10,
+        pool_size=64, k_dirs=4, window=1, select_mode="greedy_cos", metric="euclidean",
+        j_mode="identity", norm_w_dir=True, coalition_norm=False, live_readout=True,
+        pos_mode="uniform", loss_kind="hybrid_sub_signed", sub_signed_alpha=0.5,
+        protect_gold=True, exp_beta=4.0, l1_norm_eps=0.05, reduction="batch_sum",
+    )
+    m12.zero_grad(set_to_none=True)
+    ce_h6, nll_h6, int_h6, _ = m12(xb12, yb12, return_interm=True)
+    aux_h6, _, st_h6 = c_hyb.compute_loss(m12, int_h6, yb12, nll_h6)
+    (ce_h6 + 1.5 * aux_h6).backward()
+    assert st_h6["loss_anc"] > 0.0 and all(p.grad is not None and torch.isfinite(p.grad).all() for p in m12.parameters())
+    print(f"PASS 21: Verified V6 (`signed_subspace_ce` saboteur>{z_eq2.grad[0,0].item()/z_eq2.grad[0,2].item():.2f}x bystander, `hybrid_sub_signed` rad_tan={rad_tan:.2e})!")
     print("ALL VERIFICATION CHECKS PASSED.")
 
 

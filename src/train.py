@@ -188,7 +188,15 @@ def main():
     ap.add_argument("--abl-live-readout", type=int, default=0)
     ap.add_argument("--abl-reuse-clean-nll", type=int, default=0)
     ap.add_argument("--abl-jac-samples", type=int, default=16)
-    ap.add_argument("--abl-loss-kind", default="superpos_unlikelihood", choices=["superpos_unlikelihood", "unlikelihood", "signed_raw", "signed_raw_clamped", "subspace_ce", "exp_signed_clamped", "exp_unlikelihood"])
+    ap.add_argument(
+        "--abl-loss-kind",
+        default="superpos_unlikelihood",
+        choices=[
+            "superpos_unlikelihood", "unlikelihood", "signed_raw", "signed_raw_clamped",
+            "subspace_ce", "signed_subspace_ce", "hybrid_sub_signed", "exp_signed_clamped", "exp_unlikelihood",
+        ],
+    )
+    ap.add_argument("--abl-sub-signed-alpha", type=float, default=0.5, help="Weight on signed_raw_clamped in hybrid_sub_signed (1-alpha on subspace_ce)")
     ap.add_argument("--abl-reduction", default="batch_sum", choices=["batch_sum", "active_mean"], help="batch_sum: sum/(B*T); active_mean: mean over probed tokens (1/N_act)")
     ap.add_argument("--abl-comp-only", type=int, default=0, help="Isolate downstream sublayer computation Delta(x_abl) without direct identity-skip cheat")
     ap.add_argument("--abl-comp-j-delta", type=int, default=0, help="Subtract identity skip I from true_jacobian J_l so J_Delta = J_l - I matches comp_only=1")
@@ -328,6 +336,7 @@ def main():
             comp_j_delta=bool(args.abl_comp_j_delta),
             detach_rms_scale=bool(args.abl_detach_rms_scale),
             protect_gold=bool(args.abl_protect_gold),
+            sub_signed_alpha=args.abl_sub_signed_alpha,
             center_u=bool(args.abl_center_u),
             l1_norm_eps=args.abl_l1_norm_eps,
             ema=args.abl_ema,
@@ -374,6 +383,7 @@ def main():
             "abl_live_readout": args.abl_live_readout,
             "abl_reuse_clean_nll": args.abl_reuse_clean_nll,
             "abl_loss_kind": args.abl_loss_kind,
+            "abl_sub_signed_alpha": args.abl_sub_signed_alpha,
             "abl_reduction": args.abl_reduction,
             "abl_comp_only": args.abl_comp_only,
             "abl_comp_j_delta": args.abl_comp_j_delta,
