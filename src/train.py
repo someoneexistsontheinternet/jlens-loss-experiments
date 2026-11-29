@@ -191,7 +191,9 @@ def main():
     ap.add_argument("--abl-loss-kind", default="superpos_unlikelihood", choices=["superpos_unlikelihood", "unlikelihood", "signed_raw", "signed_raw_clamped", "subspace_ce", "exp_signed_clamped", "exp_unlikelihood"])
     ap.add_argument("--abl-reduction", default="batch_sum", choices=["batch_sum", "active_mean"], help="batch_sum: sum/(B*T); active_mean: mean over probed tokens (1/N_act)")
     ap.add_argument("--abl-comp-only", type=int, default=0, help="Isolate downstream sublayer computation Delta(x_abl) without direct identity-skip cheat")
-    ap.add_argument("--abl-detach-rms-scale", type=int, default=0, help="Detach RMSNorm scale in J-Lens readout so grad stays strictly in span(w_1..w_k) and leaves x_perp untouched")
+    ap.add_argument("--abl-comp-j-delta", type=int, default=0, help="Subtract identity skip I from true_jacobian J_l so J_Delta = J_l - I matches comp_only=1")
+    ap.add_argument("--abl-detach-rms-scale", type=int, default=0, help="Detach RMSNorm scale in J-Lens readout so grad leaves x_perp scratchpad untouched")
+    ap.add_argument("--abl-protect-gold", type=int, default=0, help="Condition out unprobed y_gold from full-vocab softmax denominator so y_gold is never pushed down")
     ap.add_argument("--abl-center-u", type=int, default=0, help="Mean-center u_i across valid k slots per token (sum_i a_i == 0)")
     ap.add_argument("--abl-l1-norm-eps", type=float, default=0.0, help="If >0, normalize per-token feature weights by sum(|w_i|) + eps so per-token leverage <= 1")
     ap.add_argument("--abl-exp-beta", type=float, default=0.0)
@@ -204,8 +206,8 @@ def main():
     ap.add_argument("--abl-gamma-max", type=float, default=4.0)
     ap.add_argument("--abl-hop-norm", type=int, default=1)
     ap.add_argument("--abl-enable-early", type=int, default=1)
-    ap.add_argument("--abl-layer-mode", default="fixed", choices=["fixed", "random_gap4", "random_anc_7_10", "random_3_11", "split_6_9", "split_3_11"])
-    ap.add_argument("--abl-pos-mode", default="hard_easy", choices=["hard_easy", "uniform"])
+    ap.add_argument("--abl-layer-mode", default="fixed", choices=["fixed", "random_gap4", "random_anc_7_10", "random_3_11", "random_pair_3_11", "split_6_9", "split_3_11"])
+    ap.add_argument("--abl-pos-mode", default="hard_easy", choices=["hard_easy", "uniform", "mid_nll"])
     ap.add_argument("--abl-nll-cap", type=float, default=0.0)
     ap.add_argument("--abl-live-target-head", type=int, default=0)
     ap.add_argument("--abl-gold-w", type=float, default=0.0, help="Zero-extra-FLOP Gold SFT weight inside existing selected_log_probs")
@@ -323,7 +325,9 @@ def main():
             jac_samples=args.abl_jac_samples,
             detach_prev=bool(args.abl_detach_prev),
             comp_only=bool(args.abl_comp_only),
+            comp_j_delta=bool(args.abl_comp_j_delta),
             detach_rms_scale=bool(args.abl_detach_rms_scale),
+            protect_gold=bool(args.abl_protect_gold),
             center_u=bool(args.abl_center_u),
             l1_norm_eps=args.abl_l1_norm_eps,
             ema=args.abl_ema,
@@ -346,6 +350,8 @@ def main():
             layers_desc = "rand_anc(7..10)" if not args.abl_enable_early else f"{args.abl_early_layer}->rand(7..10)"
         elif args.abl_layer_mode == "random_3_11":
             layers_desc = "rand_anc(3..11)"
+        elif args.abl_layer_mode == "random_pair_3_11":
+            layers_desc = "rand_pair(3..11)" if args.abl_enable_early else "rand_anc(4..11)"
         elif args.abl_layer_mode == "split_6_9":
             layers_desc = "split_anc(6..9)"
         elif args.abl_layer_mode == "split_3_11":
@@ -355,6 +361,7 @@ def main():
         abl_meta = {
             "abl_layers": layers_desc,
             "abl_layer_mode": args.abl_layer_mode,
+            "abl_enable_early": args.abl_enable_early,
             "abl_active_frac": args.abl_active_frac,
             "abl_probe_seqs": args.abl_probe_seqs,
             "abl_pool_size": args.abl_pool_size,
@@ -369,7 +376,9 @@ def main():
             "abl_loss_kind": args.abl_loss_kind,
             "abl_reduction": args.abl_reduction,
             "abl_comp_only": args.abl_comp_only,
+            "abl_comp_j_delta": args.abl_comp_j_delta,
             "abl_detach_rms_scale": args.abl_detach_rms_scale,
+            "abl_protect_gold": args.abl_protect_gold,
             "abl_center_u": args.abl_center_u,
             "abl_l1_norm_eps": args.abl_l1_norm_eps,
             "abl_pos_mode": args.abl_pos_mode,

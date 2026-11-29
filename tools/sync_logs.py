@@ -56,7 +56,7 @@ def main():
         jmode = meta.get("jlens_mode", summary.get("jlens_mode", "none"))
         kind  = meta.get("kind", summary.get("kind", "train"))
 
-        if jmode in ("ablation", "hybrid", "hybrid_wave8_abl") or gz_path.name.startswith(("05", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15", "16")):
+        if jmode in ("ablation", "hybrid", "hybrid_wave8_abl") or gz_path.name.startswith(("05", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15", "16", "17", "18")):
             tot_phase4_gpu_h += gpu_h
         elif jmode and jmode != "none":
             tot_jlens_gpu_h += gpu_h
@@ -86,9 +86,13 @@ def main():
             "abl_pool_size": meta.get("abl_pool_size", None),
             "abl_select_mode": meta.get("abl_select_mode", None),
             "abl_loss_kind": meta.get("abl_loss_kind", None),
+            "abl_layer_mode": meta.get("abl_layer_mode", None),
+            "abl_enable_early": meta.get("abl_enable_early", None),
             "abl_reduction": meta.get("abl_reduction", None),
             "abl_comp_only": meta.get("abl_comp_only", None),
+            "abl_comp_j_delta": meta.get("abl_comp_j_delta", None),
             "abl_detach_rms_scale": meta.get("abl_detach_rms_scale", None),
+            "abl_protect_gold": meta.get("abl_protect_gold", None),
             "abl_j_mode": meta.get("abl_j_mode", None),
             "abl_norm_w_dir": meta.get("abl_norm_w_dir", None),
             "abl_coalition_norm": meta.get("abl_coalition_norm", None),

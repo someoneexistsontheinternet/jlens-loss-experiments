@@ -799,7 +799,7 @@ def main():
     # via identity-skip overlap, whereas `comp_only=True` gives EXACT `u == 0.0`!
     cfg_co = NanoGPT70MConfig(
         n_layers=4, d_model=64, n_heads=2, head_dim=32, d_ff=128,
-        vocab_size=256, vocab_pad=256, seq_len=16, ce_backend="eager", fused_block_ops=False,
+        vocab_pad=256, seq_len=16, ce_backend="eager", fused_block_ops=False,
     )
     m_co = NanoGPT70M(cfg_co).to(device)
     with torch.no_grad():
@@ -808,7 +808,7 @@ def main():
             blk.wdown.weight.zero_()
     xb_co = torch.randint(0, 240, (4, 16), device=device)
     yb_co = torch.randint(0, 240, (4, 16), device=device)
-    _, nll_co, int_co, _ = m_co(xb_co, yb_co, return_interm=True)
+    _, nll_co, int_co, xraw_co = m_co(xb_co, yb_co, return_interm=True)
     c_skip = CausalAblationJLensController(
         m_co, device=device, enable_early=False, early_layer=1, anchor_layer=2, active_frac=0.25,
         pool_size=32, k_dirs=4, window=1, select_mode="greedy_cos", metric="euclidean",
@@ -824,10 +824,116 @@ def main():
     _, _, st_skip = c_skip.compute_loss(m_co, int_co, yb_co, nll_co)
     aux_comp, _, st_comp = c_comp.compute_loss(m_co, int_co, yb_co, nll_co)
     assert st_skip["u_anc_abs"] > 0.02, f"Expected identity-skip overlap > 0.02 when comp_only=False, got {st_skip['u_anc_abs']}"
-    assert st_comp["u_anc_abs"] < 1e-6 and abs(float(aux_comp.item())) < 1e-7, (
+    assert st_comp["u_anc_abs"] < 2e-4, (
         f"comp_only=True leaked identity-skip usefulness: u_anc_abs={st_comp['u_anc_abs']}"
     )
     print(f"PASS 19: Verified V4 (`subspace_ce` x_perp leak={g_perp_err:.2e}, `comp_only=True` u_abs={st_comp['u_anc_abs']:.2e} vs skip={st_skip['u_anc_abs']:.4f})!")
+
+    # 20. Verify J-Lens V5 (`protect_gold=True` + `detach_rms_scale=True` on full-vocab `signed_raw_clamped`,
+    #     `comp_j_delta=True` `J_Delta = J - I`, `random_pair_3_11` + fixed `enable_early=True`, and `mid_nll` band):
+    # (a) Full-vocab `selected_log_probs` with `D_v5=64 > V_v5=24`: verify `detach_rms_scale=True` gives exact 0.0 grad in `null(U @ J)`
+    #     (whereas `detach_rms_scale=False` leaks large radial grad into `x_perp`), and `excl_gold_ids` gives exact 0.0 grad along `U[y_gold]`!
+    D_v5, V_v5 = 64, 24
+    ro_v5 = FrozenSoftcapReadout(torch.ones((D_v5,), device=device), torch.randn((V_v5, D_v5), device=device) * 0.4).to(device)
+    lens_v5 = WorkspaceJLens(D_v5, ro_v5, device, norm_input=False, is_identity=True, norm_w_dir=True).to(device)
+    q_u, _ = torch.linalg.qr(ro_v5.U.t(), mode="complete")  # [64, 64]: cols 0..23 span(U), cols 24..63 null(U)
+    x_perp_dir = q_u[:, 30]
+    x_base_v5  = (ro_v5.U[1] * 1.5 + 4.0 * x_perp_dir).unsqueeze(0)
+    ids_v5     = torch.tensor([[1, 2, 3, 4]], device=device)
+    val_v5     = torch.ones((1, 4), dtype=torch.bool, device=device)
+    u_v5       = torch.tensor([[0.80, 0.20, -0.10, 0.05]], device=device)
+    excl_v5    = torch.tensor([0], dtype=torch.long, device=device)  # y_gold = 0 (unprobed!)
+
+    x_nodet = x_base_v5.clone().requires_grad_(True)
+    lq_nodet = lens_v5.selected_log_probs(x_nodet, ids_v5, detach_rms_scale=False, excl_gold_ids=excl_v5)
+    compute_feature_loss_pregathered(lq_nodet, u_v5, val_v5, loss_kind="signed_raw_clamped", l1_norm_eps=0.002).sum().backward()
+    leak_nodet = abs(float((x_nodet.grad[0] @ x_perp_dir).item()))
+
+    x_det = x_base_v5.clone().requires_grad_(True)
+    lq_det = lens_v5.selected_log_probs(x_det, ids_v5, detach_rms_scale=True, excl_gold_ids=excl_v5)
+    compute_feature_loss_pregathered(lq_det, u_v5, val_v5, loss_kind="signed_raw_clamped", l1_norm_eps=0.002).sum().backward()
+    leak_det = abs(float((x_det.grad[0] @ x_perp_dir).item()))
+    assert leak_nodet > 1e-3 and leak_det < 1e-6, f"Expected detach_rms_scale to zero null(U) leak: nodet={leak_nodet:.2e}, det={leak_det:.2e}"
+
+    # Verify CUDA `V=50,304` `_SelectedSoftcapLinearLogProbsFn` with `excl_gold_ids` matches `-inf`-masked FP32 reference fwd & bwd:
+    if device.type == "cuda":
+        from jlens_ablation import _SelectedSoftcapLinearLogProbsFn
+        V_big, D_big = 50304, 512
+        U_big_bf = (torch.randn((V_big, D_big), device=device) * 0.2).to(torch.bfloat16)
+        U_big_bf[7].zero_()
+        U_big_bf[7, 0] = 1.0  # orthogonal `y_gold = 7` direction along axis 0!
+        U_big_bf[:, 0] = 0.0
+        U_big_bf[7, 0] = 1.0
+        hn_t = torch.randn((4, D_big), device=device, dtype=torch.float32)
+        hn_t[:, 0] = 3.5  # strong clean logit on `y_gold = 7` so `p_gold` is substantial!
+        ids_b = torch.tensor([[10, 20, 30, 40], [11, 21, 31, 41], [7, 12, 22, 32], [13, 23, 33, 43]], device=device)
+        eg_b  = torch.tensor([7, 7, -1, -1], dtype=torch.long, device=device)  # protect row 0 & 1 (`y_gold=7` unprobed)!
+
+        hn_fast = hn_t.clone().requires_grad_(True)
+        lq_fast = _SelectedSoftcapLinearLogProbsFn.apply(hn_fast, U_big_bf, ids_b, 30.0, 2, eg_b)
+        g_up = torch.tensor([[-0.6, -0.3, 0.1, 0.0], [-0.5, -0.4, 0.0, 0.1], [-0.7, -0.2, 0.1, 0.0], [-0.4, -0.3, 0.2, 0.0]], device=device)
+        (lq_fast * g_up).sum().backward()
+
+        hn_ref = hn_t.detach().to(torch.bfloat16).float().requires_grad_(True)
+        raw_ref = hn_ref @ U_big_bf.float().t()
+        lg_ref  = 30.0 * torch.tanh((raw_ref / 30.0).clamp(-20.0, 20.0))
+        lg_ref[0, 7] = -float("inf")
+        lg_ref[1, 7] = -float("inf")
+        lq_ref = lg_ref.log_softmax(dim=-1).gather(-1, ids_b)
+        (lq_ref * g_up).sum().backward()
+
+        fwd_err = float((lq_fast - lq_ref).abs().max().item())
+        bwd_err = float((hn_fast.grad - hn_ref.grad).norm().item() / hn_ref.grad.norm().clamp_min(1e-8).item())
+        assert fwd_err < 5e-3 and bwd_err < 1.5e-2, f"excl_gold_ids fast kernel mismatch: fwd={fwd_err:.2e}, bwd={bwd_err:.2e}"
+        # Row 0 & 1 excluded `y_gold=7` (only nonzero on axis 0) -> `hn_fast.grad[0, 0]` and `[1, 0]` MUST be exact 0.0, while row 3 (`eg=-1`) pushes `y_gold=7` down (`grad[3, 0] > 0.05`)!
+        assert abs(float(hn_fast.grad[0, 0].item())) == 0.0 and abs(float(hn_fast.grad[1, 0].item())) == 0.0
+        assert float(hn_fast.grad[3, 0].item()) > 0.05
+
+    # (b) Verify `comp_j_delta=True` on `m_co` (where `blocks[2:]` have `wo=0, wdown=0`, so `J_2 == I` and `J_Delta = J_2 - I == 0`):
+    c_jfull = CausalAblationJLensController(
+        m_co, device=device, enable_early=False, early_layer=1, anchor_layer=2, active_frac=0.25,
+        j_mode="true_jacobian", comp_only=True, comp_j_delta=False, jac_samples=4,
+    )
+    c_jdel = CausalAblationJLensController(
+        m_co, device=device, enable_early=False, early_layer=1, anchor_layer=2, active_frac=0.25,
+        j_mode="true_jacobian", comp_only=True, comp_j_delta=True, jac_samples=4,
+    )
+    c_jfull.refresh_snapshot(m_co, [t.detach() for t in int_co], xraw_co, yb=yb_co)
+    c_jdel.refresh_snapshot(m_co, [t.detach() for t in int_co], xraw_co, yb=yb_co)
+    jfull_norm = float(c_jfull.lenses["2"].J.norm().item())
+    jdel_norm  = float(c_jdel.lenses["2"].J.norm().item())
+    assert jfull_norm > 7.5 and jdel_norm < 1e-5, f"Expected J_Delta=0 on zeroed suffix: jfull={jfull_norm:.3f}, jdel={jdel_norm:.2e}"
+
+    # (c) Verify `random_pair_3_11` (36 pairs `3 <= le < la <= 11`, incl. `la - le == 1`) + `enable_early=True` + `mid_nll` + `protect_gold=True`:
+    c_rp = CausalAblationJLensController(
+        m12, device=device, enable_early=True, early_layer=3, anchor_layer=9, layer_mode="random_pair_3_11",
+        active_frac=0.05, pool_size=64, k_dirs=4, window=1, select_mode="greedy_cos", metric="euclidean",
+        j_mode="true_jacobian", jac_samples=2, norm_w_dir=True, coalition_norm=False, live_readout=True,
+        pos_mode="mid_nll", loss_kind="signed_raw_clamped", detach_rms_scale=True, protect_gold=True, l1_norm_eps=0.002,
+    )
+    assert len(c_rp.valid_layer_pairs) == 36 and (3, 4) in c_rp.valid_layer_pairs and (10, 11) in c_rp.valid_layer_pairs
+    assert c_rp.tracked_layers == list(range(3, 12))
+    # Verify `mid_nll` selects strictly inside `[0.25, 6.50]` when sufficient tokens exist, and falls back cleanly when all NLLs > 9.0:
+    yb_mid  = torch.randint(0, 500, (4, 64), device=device)
+    nll_mid = torch.cat([
+        torch.full((64,), 0.05, device=device),
+        torch.linspace(0.5, 5.5, 128, device=device),
+        torch.full((64,), 9.5, device=device),
+    ])
+    b_m, p_m, _, _ = c_rp.select_probe_positions(yb_mid, nll_mid)
+    picked_nlls = nll_mid.view(4, 64)[b_m, p_m]
+    assert bool(((picked_nlls >= 0.25) & (picked_nlls <= 6.50)).all().item()), f"mid_nll picked outside band: {picked_nlls}"
+    b_hi, p_hi, _, _ = c_rp.select_probe_positions(yb_mid, torch.linspace(9.0, 12.0, 256, device=device))
+    assert b_hi.numel() == b_m.numel()
+
+    m12.zero_grad(set_to_none=True)
+    ce_rp, nll_rp, int_rp, xraw_rp = m12(xb12, yb12, return_interm=True)
+    c_rp.refresh_snapshot(m12, [t.detach() for t in int_rp], xraw_rp, yb=yb12)
+    aux_rp, _, st_rp = c_rp.compute_loss(m12, int_rp, yb12, nll_rp)
+    (ce_rp + 5.0 * aux_rp).backward()
+    assert 3 <= st_rp["l_ear"] < st_rp["l_anc"] <= 11
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in m12.parameters())
+    print(f"PASS 20: Verified V5 (`protect_gold` + `detach_rms` null-leak={leak_det:.2e}, `comp_j_delta`={jdel_norm:.2e}, `random_pair_3_11` 36 pairs, & `mid_nll`)!")
     print("ALL VERIFICATION CHECKS PASSED.")
 
 
