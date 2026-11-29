@@ -1,4 +1,4 @@
-"""Compact gzip-compressed JSONL logger for reproducible GitHub run artifacts."""
+"""Compact gzip-compressed JSONL logger for run telemetry."""
 import gzip
 import json
 import os
@@ -43,7 +43,7 @@ class CompressedJSONLLogger:
         self._fh.write(json.dumps(record, separators=(",", ":")) + "\n")
         self._fh.flush()
 
-    def close(self, summary: dict = None):
+    def close(self, summary: dict | None = None):
         if summary is not None:
             self.write({"type": "summary", **summary})
         self._fh.close()
