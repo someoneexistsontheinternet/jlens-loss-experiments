@@ -6,6 +6,7 @@ Targeted mathematical & systems verification suite for `src/jlens_ablation.py` o
   3. Verifies `superpos_unlikelihood` fixes Flaw #1 (sibling positive features do NOT cannibalize dominant feature `q_1 = 0.70`), bounds negative `u_i < 0` (`loss >= 0`, vanishing grad as `q_i -> 0`), and `strength=0` yields exact zero usefulness & zero grad.
   4. Verifies end-to-end `CausalAblationJLensController` stops early probes at `anchor_layer` (never executing suffix blocks!) and leaves frozen readout grad-free.
 """
+import math
 import sys
 import time
 from pathlib import Path
@@ -860,7 +861,6 @@ def main():
 
     # Verify CUDA `V=50,304` `_SelectedSoftcapLinearLogProbsFn` with `excl_gold_ids` matches `-inf`-masked FP32 reference fwd & bwd:
     if device.type == "cuda":
-        from jlens_ablation import _SelectedSoftcapLinearLogProbsFn
         V_big, D_big = 50304, 512
         U_big_bf = (torch.randn((V_big, D_big), device=device) * 0.2).to(torch.bfloat16)
         U_big_bf[7].zero_()
@@ -988,8 +988,7 @@ def main():
 
     # 22. Verify V7 Two-Stage Schedule (`Wave8 1..500 solo -> Simultaneous Wave8 + Causal-Ablation 500..1700`),
     #     `Wave8` `[2,5,8,11]` focusing-wave endpoints (`L02` uniform `[0.125x8]` -> `L11` `h1>0.80`),
-    #     and `V7.4` (`random_3_11 + pool=256 + kmeans + k=16 + signed_subspace_ce`)!
-    from jlens_wave8 import Wave8SteinJLensController
+    #     `max_seqs` shared-KV bounding, and `V7.4` (`random_3_11 + pool=256 + kmeans + k=16 + signed_subspace_ce`)!
     w8_v7 = Wave8SteinJLensController(
         n_layers=12, d_model=64, vocab_pad=512, micro_tokens=4096, device=device,
         horizons=8, k_vocab=128, ema=0.90, softcap=30.0, layer_indices=[2, 5, 8, 11],
@@ -1030,7 +1029,7 @@ def main():
     yb_v7 = torch.randint(0, 500, (64, 64), device=device)
     c_v74 = CausalAblationJLensController(
         m_v7, device=device, enable_early=False, layer_mode="random_3_11", anchor_layer=9,
-        active_frac=0.02, pool_size=256, k_dirs=16, window=1, select_mode="kmeans", metric="euclidean",
+        active_frac=0.02, max_seqs=16, pool_size=256, k_dirs=16, window=1, select_mode="kmeans", metric="euclidean",
         j_mode="true_jacobian", jac_samples=4, ema=0.35, norm_w_dir=True, coalition_norm=False,
         live_readout=True, reuse_clean_nll=False, pos_mode="uniform", loss_kind="signed_subspace_ce",
         detach_rms_scale=True, exp_beta=4.0, l1_norm_eps=0.05, reduction="batch_sum",
@@ -1042,7 +1041,7 @@ def main():
     cand_v7 = w8_v7.sample_vocab_candidates()
     w8_loss_v7, w8_obs_v7 = w8_v7.compute_loss(int_v7, m_v7.out_norm.weight, m_v7.tok_emb.weight, yb_v7, nll_v7, cand_v7)
     abl_loss_v7, _, st_v7 = c_v74.compute_loss(m_v7, int_v7, yb_v7, nll_v7)
-    assert st_v7["k_filled"] == 16.0 and 3 <= st_v7["l_anc"] <= 11
+    assert st_v7["k_filled"] == 16.0 and st_v7["n_seqs"] <= 16 and 3 <= st_v7["l_anc"] <= 11
     tot_v7 = ce_v7 + 0.06 * w8_loss_v7 + 2.0 * abl_loss_v7
     tot_v7.backward()
     assert torch.isfinite(tot_v7) and all(p.grad is not None and torch.isfinite(p.grad).all() for p in m_v7.parameters())

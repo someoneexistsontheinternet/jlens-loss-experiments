@@ -1385,6 +1385,7 @@ class CausalAblationJLensController:
         anchor_layer: int = 9,
         active_frac: float = 0.02,
         probe_seqs: int = 64,
+        max_seqs: int = 0,
         pool_size: int = 64,
         k_dirs: int = 8,
         window: int = 4,
@@ -1447,6 +1448,7 @@ class CausalAblationJLensController:
         self.layer_mode         = layer_mode
         self.active_frac        = float(active_frac)
         self.probe_seqs         = probe_seqs
+        self.max_seqs           = int(max_seqs)
         self.pool_size          = pool_size
         self.k_dirs             = k_dirs
         self.window             = window
@@ -1652,7 +1654,7 @@ class CausalAblationJLensController:
         if n_act is None:
             if self.active_frac > 0.0:
                 n_act = max(2, int(round(self.active_frac * micro_batch * T)))
-                n_uniq_seqs = micro_batch
+                n_uniq_seqs = min(micro_batch, self.max_seqs) if self.max_seqs > 0 else micro_batch
             else:
                 n_act = min(self.probe_seqs, micro_batch)
                 n_uniq_seqs = n_act
@@ -1814,6 +1816,10 @@ class CausalAblationJLensController:
             valid_bt[:, :T_v] &= (yb[:, m : T_v + m] != EOT_TOKEN)
 
         if self.active_frac > 0.0:
+            if 0 < self.max_seqs < B:
+                keep_b = torch.zeros((B,), dtype=torch.bool, device=yb.device)
+                keep_b[torch.randperm(B, device=yb.device)[:self.max_seqs]] = True
+                valid_bt = valid_bt & keep_b.unsqueeze(1)
             valid_flat = valid_bt.reshape(-1)
             n_valid = int(valid_flat.sum().item())
             n_act_tot = min(n_valid, max(2, int(round(self.active_frac * M_tot))))

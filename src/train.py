@@ -178,6 +178,7 @@ def main():
     ap.add_argument("--abl-anchor-layer", type=int, default=9)
     ap.add_argument("--abl-active-frac", type=float, default=0.02, help="Fraction of batch tokens probed (e.g. 0.005, 0.02, 0.06, 0.15; 0 uses --abl-probe-seqs)")
     ap.add_argument("--abl-probe-seqs", type=int, default=64)
+    ap.add_argument("--abl-max-seqs", type=int, default=0, help="If >0 with active_frac>0, sample active positions from this many random sequences per step (shared KV)")
     ap.add_argument("--abl-pool-size", type=int, default=64)
     ap.add_argument("--abl-k", type=int, default=8)
     ap.add_argument("--abl-window", type=int, default=4)
@@ -302,6 +303,7 @@ def main():
             anchor_layer=args.abl_anchor_layer,
             active_frac=args.abl_active_frac,
             probe_seqs=args.abl_probe_seqs,
+            max_seqs=args.abl_max_seqs,
             pool_size=args.abl_pool_size,
             k_dirs=args.abl_k,
             window=args.abl_window,
@@ -378,6 +380,7 @@ def main():
             "abl_enable_early": args.abl_enable_early,
             "abl_active_frac": args.abl_active_frac,
             "abl_probe_seqs": args.abl_probe_seqs,
+            "abl_max_seqs": args.abl_max_seqs,
             "abl_pool_size": args.abl_pool_size,
             "abl_k": args.abl_k,
             "abl_window": args.abl_window,

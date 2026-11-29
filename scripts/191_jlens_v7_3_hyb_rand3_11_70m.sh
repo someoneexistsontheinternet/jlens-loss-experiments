@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
-echo "[191_jlens_v7_3_hyb_rand3_11_70m] Commit: ${GIT_COMMIT_SHA:-local} | Run: ${RUN_ID:-v7_3_hyb_r311_s42}"
+echo "[191_jlens_v7_3_hyb_rand3_11_anneal85_70m] Commit: ${GIT_COMMIT_SHA:-local} | Run: ${RUN_ID:-v7_3_r311_anneal85_s42}"
 PYTHONPATH=src python3 src/train.py \
   --linear-mode bf16 --jlens-mode hybrid \
-  --hybrid-w8-layers "2,5,8,11" --hybrid-w8-kvocab 1536 --hybrid-w8-every 2 --hybrid-w8-weight 0.06 \
+  --hybrid-w8-layers "2,5,8,11" --hybrid-w8-kvocab 768 --hybrid-w8-every 1 --hybrid-w8-weight 0.05 \
   --hybrid-w8-start-frac 0.0 --hybrid-w8-flat-end-frac 0.70 --hybrid-w8-end-frac 0.85 --hybrid-w8-upd-every 25 --hybrid-w8-ema 0.90 \
-  --jlens-weight 4.22 --jlens-start-step 500 --jlens-flat-end-frac 0.70 --jlens-end-frac 0.85 --jlens-every 2 --jlens-upd-every 10 \
-  --abl-enable-early 0 --abl-layer-mode random_3_11 --abl-anchor-layer 9 --abl-active-frac 0.0032 \
+  --jlens-weight 3.07 --jlens-start-step 500 --jlens-flat-end-frac 0.70 --jlens-end-frac 0.85 --jlens-every 1 --jlens-upd-every 10 \
+  --abl-enable-early 0 --abl-layer-mode random_3_11 --abl-anchor-layer 9 --abl-max-seqs 64 --abl-active-frac 0.0022 \
   --abl-pool-size 64 --abl-k 8 --abl-window 1 --abl-select-mode greedy_cos \
   --abl-metric euclidean --abl-j-mode true_jacobian --abl-ema 0.35 --abl-jac-samples 12 --abl-norm-w-dir 1 \
   --abl-coalition-norm 0 --abl-live-readout 1 --abl-reuse-clean-nll 0 \
